@@ -1549,9 +1549,10 @@ def appview_outage_failures():
 
 
 def notice_next_editions(files, sleep=time.sleep):
-    """Page ops once per con and year when the con's posts name a year past its
-    newest edition, keyed "<series>:<year>" in NOTICED_FILE. The notice links
-    the newest such post and up to NOTICE_EXTRA_LINKS more. A notice is
+    """Page ops once per con when its posts name a year past its newest edition
+    that hasn't been noticed yet; each year is recorded as "<series>:<year>" in
+    NOTICED_FILE. The message names every such year, links the newest matching
+    post and up to NOTICE_EXTRA_LINKS more. A notice is
     recorded only after Telegram accepts the message, so a
     failed send retries at the next sweep. The first failed send or state write,
     or NOTICE_FETCH_FAILURE_LIMIT failed feed fetches in a row, ends the pass:
@@ -1562,10 +1563,7 @@ def notice_next_editions(files, sleep=time.sleep):
                    "Fix or remove the file; removing it re-sends a notice for every con whose recent posts still name a later year.")
         return 0
     sent = attempts = fetch_failures = 0
-    stop = False
     for fn in files:
-        if stop:
-            break
         try:
             with open(fn) as f:
                 con = json.load(f)
@@ -1589,45 +1587,57 @@ def notice_next_editions(files, sleep=time.sleep):
                     break
                 continue
             fetch_failures = 0
-            # One notice per con per later year, not per post: a con that has
-            # announced next year mentions it in many posts, and every one of
-            # them used to page ops. The feed is newest first.
+            # One notice per con, not per post: a con that has announced next
+            # year mentions it in many posts, and every one of them used to page
+            # ops. Each later year is recorded as "<series>:<year>", so later
+            # posts about a noticed year send nothing. All of a con's unnoticed
+            # years go in the same message and are recorded together, so a
+            # failed send retries them together and a post naming two years is
+            # still one send. The feed is newest first.
             series = os.path.basename(fn)[:-5]
-            by_year = {}
+            matched = []
+            years = set()
             for post in posts:
-                url = post.get("url")
-                if not url:
+                if not post.get("url"):
                     continue
-                for year in later_years(post.get("text"), newest_year):
-                    by_year.setdefault(year, []).append(post)
-            for year in sorted(by_year):
-                key = f"{series}:{year}"
-                if key in noticed:
-                    continue
-                year_posts = by_year[year]
-                first = year_posts[0]
-                if attempts:
-                    sleep(NOTICE_SEND_INTERVAL)
-                attempts += 1
-                text = (f"📅 {con.get('name', os.path.basename(fn))} may have announced a {year} "
-                        f"edition (newest listed: {newest_year}).\n{first['url']}\n\n"
-                        f"{first.get('text', '')[:1500]}")
-                if len(year_posts) > 1:
-                    more = [p["url"] for p in year_posts[1:1 + NOTICE_EXTRA_LINKS]]
-                    text += (f"\n\n{len(year_posts) - 1} other recent post(s) mention {year}:\n"
-                             + "\n".join(more))
-                if not ops_notify(text):
-                    log(f"next-edition: notice for {key} not sent; stopping, the rest retry next sweep")
-                    stop = True
-                    break
-                sent += 1
-                noticed[key] = {"url": first["url"], "noticedAt": TODAY.isoformat()}
-                try:
-                    save_noticed(noticed)  # per send, so a crash mid-burst can't re-send the earlier ones
-                except OSError as e:
-                    log(f"next-edition: state write failed after sending {key}: {e}; stopping this pass")
-                    stop = True
-                    break
+                new_years = {y for y in later_years(post.get("text"), newest_year)
+                             if f"{series}:{y}" not in noticed}
+                if new_years:
+                    matched.append(post)
+                    years |= new_years
+            if not matched:
+                continue
+            years = sorted(years)
+            years_text = " and ".join(str(y) for y in years)
+            first = matched[0]
+            if attempts:
+                sleep(NOTICE_SEND_INTERVAL)
+            attempts += 1
+            text = (f"📅 {con.get('name', os.path.basename(fn))} may have announced a {years_text} "
+                    f"edition (newest listed: {newest_year}).\n{first['url']}\n\n"
+                    f"{first.get('text', '')[:1500]}")
+            if len(matched) > 1:
+                more = [p["url"] for p in matched[1:1 + NOTICE_EXTRA_LINKS]]
+                text += (f"\n\n{len(matched) - 1} other recent post(s) mention {years_text}:\n"
+                         + "\n".join(more))
+            if not ops_notify(text):
+                log(f"next-edition: notice for {series} {years_text} not sent; stopping, "
+                    "the rest retry next sweep")
+                break
+            sent += 1
+            for year in years:
+                noticed[f"{series}:{year}"] = {"url": first["url"], "noticedAt": TODAY.isoformat()}
+            # Also record each post URL the notice covered, in the earlier
+            # per-post shape, so a rollback to a worker that dedups by post
+            # URL doesn't page ops again for these posts.
+            for post in matched:
+                noticed.setdefault(post["url"], {"series": series, "noticedAt": TODAY.isoformat()})
+            try:
+                save_noticed(noticed)  # per send, so a crash mid-burst can't re-send the earlier ones
+            except OSError as e:
+                log(f"next-edition: state write failed after sending {series} {years_text}: {e}; "
+                    "stopping this pass")
+                break
         except Exception as e:
             log(f"next-edition: skipping {os.path.basename(fn)}: {e}")
     if sent:
