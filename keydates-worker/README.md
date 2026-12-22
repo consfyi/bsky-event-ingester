@@ -14,9 +14,11 @@ later only when both models agree the old and new posts are the same sign-up)
 
 The sweep also sends next-edition notices (CON-79). For each Bluesky-mapped
 con with no edition starting after today, it reads the con's recent posts. When
-a post names a year later than the newest edition's start year, it sends the
-post link to the ops Telegram channel. Add the edition by hand after checking
-the post. Each post gets one notice; the record of sent notices lives in
+posts name a year later than the newest edition's start year, it sends one
+message per con and year to the ops Telegram channel, with the newest such post
+and links to up to 3 others. Add the edition by hand after checking the post.
+Each con and year gets one notice, so later posts about the same year send
+nothing; the record of sent notices (keyed `<series>:<year>`) lives in
 `next_edition_noticed.json` next to the verdict cache. A failed send retries at
 the next sweep. The step runs after the outage check (CON-35), so a run that
 pages for an outage exits before it. It also doesn't run when the sweep saw a
