@@ -3935,7 +3935,8 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
         self.run_notice([fn])
         with open(kw.NOTICED_FILE) as f:
-            self.assertIn(f"https://bsky.app/profile/{DID}/post/3aaa", json.load(f))
+            state = json.load(f)
+        self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3aaa")
 
     def test_unreadable_state_file_stops_the_pass_and_keeps_the_file(self):
         # starting empty would re-send every old notice, and the first save
@@ -3972,9 +3973,11 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.assertIn("/post/3aaa", self.sent[0])
 
     def test_send_that_raises_keeps_earlier_sends_recorded(self):
-        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
-        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT),
-                           self.post("3bbb", "Registration for BLFC 2027 opens in May")]
+        did_b = "did:plc:othertestothertestother"
+        fn_a = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        fn_b = self.write_con("Othercon", [("2026-09-01", "2026-09-03")], did=did_b)
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
+        self.feeds[did_b] = [self.post("3bbb", "Othercon 2027 is March 4-7!", did=did_b)]
         calls, on_disk = [], []
 
         def notify_then_raise(text):
@@ -3982,26 +3985,29 @@ class NextEditionNoticeTest(unittest.TestCase):
             if len(calls) == 2:
                 # the first send is already on disk before the second goes out
                 with open(kw.NOTICED_FILE) as f:
-                    on_disk.extend(json.load(f))
+                    on_disk.extend(k for k in json.load(f) if not k.startswith("https://"))
                 raise RuntimeError("network died mid-burst")
             self.sent.append(text)
             return True
 
         with unittest.mock.patch.object(kw, "ops_notify", notify_then_raise):
-            self.assertEqual(self.run_notice([fn]), 1)
-        self.assertEqual(on_disk, [f"https://bsky.app/profile/{DID}/post/3aaa"])
+            self.assertEqual(self.run_notice([fn_a, fn_b]), 1)
+        self.assertEqual(on_disk, ["blfc:2027"])
         with open(kw.NOTICED_FILE) as f:
-            self.assertEqual(list(json.load(f)),
-                             [f"https://bsky.app/profile/{DID}/post/3aaa"])
-        self.assertEqual(self.run_notice([fn]), 1)
+            self.assertEqual([k for k in json.load(f) if not k.startswith("https://")],
+                             ["blfc:2027"])
+        self.assertEqual(self.run_notice([fn_a, fn_b]), 1)
         self.assertEqual(len(self.sent), 2)
         self.assertIn("/post/3bbb", self.sent[1])
 
     def test_sends_are_spaced_by_the_interval_only_between_sends(self):
-        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
-        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT),
-                           self.post("3bbb", "Registration for BLFC 2027 opens in May"),
-                           self.post("3ccc", "BLFC 2027 hotel block opens soon")]
+        # three cons, so three notices
+        dids = [DID, "did:plc:othertestothertestother", "did:plc:thirdtestthirdtestthird"]
+        files = [self.write_con(n, [("2026-10-12", "2026-10-15")], did=d)
+                 for n, d in zip(("Blfc", "Othercon", "Thirdcon"), dids)]
+        for i, d in enumerate(dids):
+            self.feeds[d] = [self.post(f"3p{i}", f"See you in 2027! #{i}", did=d)]
+        fn = files
         events = []
 
         def notify(text):
@@ -4009,11 +4015,11 @@ class NextEditionNoticeTest(unittest.TestCase):
             return True
 
         with unittest.mock.patch.object(kw, "ops_notify", notify):
-            kw.notice_next_editions([fn], sleep=lambda s: events.append(("sleep", s)))
+            kw.notice_next_editions(fn, sleep=lambda s: events.append(("sleep", s)))
             sleep = ("sleep", kw.NOTICE_SEND_INTERVAL)
             self.assertEqual(events, ["send", sleep, "send", sleep, "send"])
             events.clear()
-            kw.notice_next_editions([fn], sleep=lambda s: events.append(("sleep", s)))
+            kw.notice_next_editions(fn, sleep=lambda s: events.append(("sleep", s)))
         self.assertEqual(events, [])
 
     def test_attempt_after_a_raised_send_still_waits_the_interval(self):
@@ -4053,9 +4059,10 @@ class NextEditionNoticeTest(unittest.TestCase):
             self.assertEqual(self.run_notice([fn_a, fn_b]), 0)
         self.assertEqual(len(calls), 1)
         self.assertFalse(os.path.exists(kw.NOTICED_FILE))
-        # the next sweep sends everything the stopped pass skipped
-        self.assertEqual(self.run_notice([fn_a, fn_b]), 3)
-        self.assertEqual(len(self.sent), 3)
+        # the next sweep sends everything the stopped pass skipped: one
+        # notice per con, since both Blfc posts are about 2027
+        self.assertEqual(self.run_notice([fn_a, fn_b]), 2)
+        self.assertEqual(len(self.sent), 2)
 
     def test_state_write_failure_stops_the_pass(self):
         did_b = "did:plc:othertestothertestother"
@@ -4092,6 +4099,88 @@ class NextEditionNoticeTest(unittest.TestCase):
             self.run_notice([bad_list, bad_events, bad_start, missing, corrupt, fn]), 1)
         self.assertEqual(len(self.sent), 1)
         self.assertIn("Blfc", self.sent[0])
+
+    def test_many_posts_about_the_same_year_send_one_notice(self):
+        # a con that has announced next year keeps mentioning it; ops should
+        # hear about the con once, not once per post
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post(f"3p{i:02d}", f"BLFC 2027 update #{i}") for i in range(12)]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertEqual(len(self.sent), 1)
+        # the newest post leads, then up to NOTICE_EXTRA_LINKS more links and a count
+        self.assertIn("/post/3p00", self.sent[0])
+        self.assertIn("11 other recent post(s) mention a later year", self.sent[0])
+        for i in range(1, 1 + kw.NOTICE_EXTRA_LINKS):
+            self.assertIn(f"/post/3p{i:02d}", self.sent[0])
+        self.assertNotIn(f"/post/3p{1 + kw.NOTICE_EXTRA_LINKS:02d}", self.sent[0])
+
+    def test_new_post_about_an_already_noticed_year_sends_nothing(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.feeds[DID] = [self.post("3bbb", "Happy New Year! See you at BLFC 2027")] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_further_year_gets_its_own_notice(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
+        self.run_notice([fn])
+        self.feeds[DID] = [self.post("3bbb", "BLFC 2028 moves to a new venue")] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn("2028", self.sent[1])
+        self.assertIn("/post/3bbb", self.sent[1])
+
+    def test_unnoticed_years_share_one_notice_and_are_recorded_together(self):
+        # a post naming two years is one send, and a failed send retries both
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", "BLFC 2027 is set, and 2028 moves to a new venue")]
+        self.fail_sends = True
+        self.assertEqual(self.run_notice([fn]), 0)
+        self.assertFalse(os.path.exists(kw.NOTICED_FILE))
+        self.fail_sends = False
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("2027 and 2028", self.sent[0])
+        with open(kw.NOTICED_FILE) as f:
+            state = json.load(f)
+        self.assertIn("blfc:2027", state)
+        self.assertIn("blfc:2028", state)
+        self.assertEqual(self.run_notice([fn]), 0)
+
+    def test_each_year_links_and_records_a_post_that_names_it(self):
+        # the only 2028 post comes after more 2027 posts than the link cap
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = ([self.post(f"3p{i}", f"BLFC 2027 update #{i}") for i in range(5)]
+                           + [self.post("3late", "BLFC 2028 moves to a new venue")])
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn("2027 and 2028", self.sent[0])
+        self.assertIn("/post/3late", self.sent[0])
+        with open(kw.NOTICED_FILE) as f:
+            state = json.load(f)
+        self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3p0")
+        self.assertEqual(state["blfc:2028"]["url"], f"https://bsky.app/profile/{DID}/post/3late")
+
+    def test_covered_post_urls_are_recorded_for_a_rollback(self):
+        # a worker that dedups by post URL must not re-send these after a rollback
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT),
+                           self.post("3bbb", "Registration for BLFC 2027 opens in May"),
+                           self.post("3ccc", "Hotel block for October closes soon")]
+        self.run_notice([fn])
+        with open(kw.NOTICED_FILE) as f:
+            state = json.load(f)
+        self.assertIn(f"https://bsky.app/profile/{DID}/post/3aaa", state)
+        self.assertIn(f"https://bsky.app/profile/{DID}/post/3bbb", state)
+        self.assertNotIn(f"https://bsky.app/profile/{DID}/post/3ccc", state)
+
+    def test_each_con_is_noticed_separately_for_the_same_year(self):
+        did_b = "did:plc:othertestothertestother"
+        fn_a = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        fn_b = self.write_con("Othercon", [("2026-09-01", "2026-09-03")], did=did_b)
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
+        self.feeds[did_b] = [self.post("3ccc", "Othercon 2027 is March 4-7!", did=did_b)]
+        self.assertEqual(self.run_notice([fn_a, fn_b]), 2)
 
     def test_publish_never_stages_the_noticed_file(self):
         data_dir = os.path.join(self.tmp.name, "data")
