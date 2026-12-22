@@ -1610,6 +1610,11 @@ def notice_next_editions(files, sleep=time.sleep):
             years = sorted(years)
             years_text = " and ".join(str(y) for y in years)
             first = matched[0]
+            # the newest post for each year, so every year in the message has
+            # a post ops can check, and its record points at a post naming it
+            support = {y: next(p for p in matched
+                               if y in later_years(p.get("text"), newest_year))
+                       for y in years}
             if attempts:
                 sleep(NOTICE_SEND_INTERVAL)
             attempts += 1
@@ -1617,8 +1622,13 @@ def notice_next_editions(files, sleep=time.sleep):
                     f"edition (newest listed: {newest_year}).\n{first['url']}\n\n"
                     f"{first.get('text', '')[:1500]}")
             if len(matched) > 1:
-                more = [p["url"] for p in matched[1:1 + NOTICE_EXTRA_LINKS]]
-                text += (f"\n\n{len(matched) - 1} other recent post(s) mention {years_text}:\n"
+                # each year's supporting post first, then the newest others
+                more = []
+                for p in [support[y] for y in years] + matched[1:]:
+                    if p is not first and p["url"] not in more:
+                        more.append(p["url"])
+                more = more[:max(NOTICE_EXTRA_LINKS, len(years) - 1)]
+                text += (f"\n\n{len(matched) - 1} other recent post(s) mention a later year:\n"
                          + "\n".join(more))
             if not ops_notify(text):
                 log(f"next-edition: notice for {series} {years_text} not sent; stopping, "
@@ -1626,7 +1636,8 @@ def notice_next_editions(files, sleep=time.sleep):
                 break
             sent += 1
             for year in years:
-                noticed[f"{series}:{year}"] = {"url": first["url"], "noticedAt": TODAY.isoformat()}
+                noticed[f"{series}:{year}"] = {"url": support[year]["url"],
+                                               "noticedAt": TODAY.isoformat()}
             # Also record each post URL the notice covered, in the earlier
             # per-post shape, so a rollback to a worker that dedups by post
             # URL doesn't page ops again for these posts.

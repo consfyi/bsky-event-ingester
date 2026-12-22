@@ -4109,7 +4109,7 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         # the newest post leads, then up to NOTICE_EXTRA_LINKS more links and a count
         self.assertIn("/post/3p00", self.sent[0])
-        self.assertIn("11 other recent post(s) mention 2027", self.sent[0])
+        self.assertIn("11 other recent post(s) mention a later year", self.sent[0])
         for i in range(1, 1 + kw.NOTICE_EXTRA_LINKS):
             self.assertIn(f"/post/3p{i:02d}", self.sent[0])
         self.assertNotIn(f"/post/3p{1 + kw.NOTICE_EXTRA_LINKS:02d}", self.sent[0])
@@ -4147,6 +4147,19 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.assertIn("blfc:2027", state)
         self.assertIn("blfc:2028", state)
         self.assertEqual(self.run_notice([fn]), 0)
+
+    def test_each_year_links_and_records_a_post_that_names_it(self):
+        # the only 2028 post comes after more 2027 posts than the link cap
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = ([self.post(f"3p{i}", f"BLFC 2027 update #{i}") for i in range(5)]
+                           + [self.post("3late", "BLFC 2028 moves to a new venue")])
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn("2027 and 2028", self.sent[0])
+        self.assertIn("/post/3late", self.sent[0])
+        with open(kw.NOTICED_FILE) as f:
+            state = json.load(f)
+        self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3p0")
+        self.assertEqual(state["blfc:2028"]["url"], f"https://bsky.app/profile/{DID}/post/3late")
 
     def test_covered_post_urls_are_recorded_for_a_rollback(self):
         # a worker that dedups by post URL must not re-send these after a rollback
