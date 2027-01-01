@@ -4177,7 +4177,7 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.feeds[DID] = [self.post("3bbb", self.BLFC_TEXT)] + self.feeds[DID]
         self.assertEqual(self.run_notice([fn]), 1)
         self.assertIn("/post/3bbb", self.sent[1])
-        self.assertIn(f"first noticed {self.TODAY.isoformat()}", self.sent[1])
+        self.assertIn(f"last noticed {self.TODAY.isoformat()}", self.sent[1])
         with open(kw.NOTICED_FILE) as f:
             state = json.load(f)
         self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3bbb")
@@ -4233,6 +4233,42 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.assertEqual(self.run_notice([fn]), 1)
         self.assertLessEqual(len(self.sent[1]), kw.NOTICE_MAX_CHARS)
         self.assertIn(f"/post/3y{named[-1] + 1}", self.sent[1])
+
+    def test_a_third_notice_shows_the_last_notice_date(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", "Maybe 2027?")]
+        self.run_notice([fn])
+        self.later(kw.NOTICE_REPEAT_DAYS)
+        second = kw.TODAY.isoformat()
+        self.feeds[DID] = [self.post("3bbb", "BLFC 2027 soon")] + self.feeds[DID]
+        self.run_notice([fn])
+        self.later(kw.NOTICE_REPEAT_DAYS * 2)
+        self.feeds[DID] = [self.post("3ccc", self.BLFC_TEXT)] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn(f"last noticed {second}", self.sent[2])
+
+    def test_post_with_a_deferred_year_can_still_page_for_it(self):
+        # a year left out for size must stay repeat-eligible through the
+        # posts that name it, even if another of their years went out
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        with open(kw.NOTICED_FILE, "w") as f:
+            json.dump({"blfc:2028": {"url": "old", "noticedAt": self.TODAY.isoformat()}}, f)
+        self.later(kw.NOTICE_REPEAT_DAYS)
+        self.feeds[DID] = [self.post("3both", "BLFC 2027 is set, and 2028 moves to a new venue")]
+        # the first pass can fit only 2027
+        real = kw.build_next_edition_notice
+        calls = []
+
+        def only_first_year(name, ny, matched, years, prev):
+            calls.append(years)
+            return real(name, ny, matched, years[:1] if len(calls) == 1 else years, prev)
+
+        with unittest.mock.patch.object(kw, "build_next_edition_notice", only_first_year):
+            self.assertEqual(self.run_notice([fn]), 1)
+            self.assertIn("a 2027 edition", self.sent[0])
+            self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn("a 2028 edition", self.sent[1])
+        self.assertIn("/post/3both", self.sent[1])
 
     def test_covered_post_urls_are_recorded_for_a_rollback(self):
         # a worker that dedups by post URL must not re-send these after a rollback

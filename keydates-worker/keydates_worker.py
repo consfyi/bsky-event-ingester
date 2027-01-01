@@ -1582,7 +1582,7 @@ def build_next_edition_notice(name, newest_year, matched, years, previous):
         years_text = " and ".join(str(y) for y in ys)
         earlier = sorted(r["noticedAt"] for y in ys
                          if isinstance(r := previous.get(y), dict) and r.get("noticedAt"))
-        again = f"; first noticed {earlier[0]}" if earlier else ""
+        again = f"; last noticed {earlier[-1]}" if earlier else ""
         head = (f"📅 {name} may have announced a {years_text} edition "
                 f"(newest listed: {newest_year}{again}).\n{first['url']}\n\n")
         for n in (extra, 0):
@@ -1689,8 +1689,11 @@ def notice_next_editions(files, sleep=time.sleep):
             # Also record each post URL the notice covered, in the earlier
             # per-post shape, so a rollback to a worker that dedups by post
             # URL doesn't page ops again for these posts.
+            # Only a post whose eligible years all went out: a post that also
+            # names a deferred year must stay unseen, so it can still page
+            # for that year on the next sweep.
             for post, eligible in matched:
-                if eligible & set(years):
+                if eligible <= set(years):
                     noticed.setdefault(post["url"], {"series": series,
                                                      "noticedAt": TODAY.isoformat()})
             try:
