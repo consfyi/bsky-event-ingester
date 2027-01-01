@@ -17,8 +17,12 @@ con with no edition starting after today, it reads the con's recent posts. When
 posts name a year later than the newest edition's start year, it sends the
 ops Telegram channel one message for that con, naming every such year not
 noticed yet, with the newest matching post and links to up to 3 others. Add
-the edition by hand after checking the post. Each con and year is noticed once,
-so later posts about the same year send nothing. The record of sent notices
+the edition by hand after checking the post. After a con and year are noticed,
+later posts about that year send nothing for 14 days; after that, a post not
+seen before sends one more notice, in case the first was a passing mention.
+Each message stays under Telegram's 4096-character limit and links a post for
+every year it names; a year that doesn't fit waits for the next sweep. The
+record of sent notices
 lives in `next_edition_noticed.json` next to the verdict cache, keyed
 `<series>:<year>`; it also keeps each covered post URL, so rolling back to a
 worker that dedups by post URL doesn't re-send them. A failed send retries at

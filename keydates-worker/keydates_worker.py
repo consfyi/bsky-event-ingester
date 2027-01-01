@@ -1540,6 +1540,63 @@ def names_later_year(text, newest_year):
 
 # extra post links listed under a notice when several posts name the year
 NOTICE_EXTRA_LINKS = 3
+# a noticed year can page again after this many days, for a post not seen before
+NOTICE_REPEAT_DAYS = 14
+# Telegram's sendMessage limit; ops_notify truncates past it, which could cut
+# the only link for a year, so notices are built to fit
+NOTICE_MAX_CHARS = 4096
+NOTICE_EXCERPT_CHARS = 1500
+
+
+def notice_expired(record):
+    """True when a "<series>:<year>" record is NOTICE_REPEAT_DAYS old or more.
+    A record without a readable date counts as fresh, so a bad entry can't
+    turn into a repeat page."""
+    try:
+        noticed_at = datetime.date.fromisoformat(record["noticedAt"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (TODAY - noticed_at).days >= NOTICE_REPEAT_DAYS
+
+
+def build_next_edition_notice(name, newest_year, matched, years, previous):
+    """Builds the ops message for one con within NOTICE_MAX_CHARS.
+
+    matched is [(post, eligible_years)], newest first; years is sorted;
+    previous maps a year to its earlier record, or None. Every year in the
+    message has a linked post that names it. When they can't all fit, the
+    excerpt shrinks first, then the extra links go, then the latest years
+    are left for the next sweep. Returns (text, years, {year: post})."""
+    for k in range(len(years), 0, -1):
+        ys = years[:k]
+        posts = [p for p, eligible in matched if eligible & set(ys)]
+        first = posts[0]
+        support = {y: next(p for p, eligible in matched if y in eligible) for y in ys}
+        needed = []
+        for y in ys:
+            url = support[y]["url"]
+            if support[y] is not first and url not in needed:
+                needed.append(url)
+        others = [p["url"] for p in posts[1:] if p["url"] not in needed]
+        extra = max(0, max(NOTICE_EXTRA_LINKS, len(ys) - 1) - len(needed))
+        years_text = " and ".join(str(y) for y in ys)
+        earlier = sorted(r["noticedAt"] for y in ys
+                         if isinstance(r := previous.get(y), dict) and r.get("noticedAt"))
+        again = f"; first noticed {earlier[0]}" if earlier else ""
+        head = (f"📅 {name} may have announced a {years_text} edition "
+                f"(newest listed: {newest_year}{again}).\n{first['url']}\n\n")
+        for n in (extra, 0):
+            links = needed + others[:n]
+            tail = ""
+            if len(posts) > 1:
+                tail = (f"\n\n{len(posts) - 1} other recent post(s) mention a later year:\n"
+                        + "\n".join(links))
+            room = NOTICE_MAX_CHARS - len(head) - len(tail)
+            if room >= 0:
+                excerpt = first.get("text", "")[:min(NOTICE_EXCERPT_CHARS, room)]
+                return head + excerpt + tail, ys, support
+    # unreachable in practice: one year and no links always fits
+    return head[:NOTICE_MAX_CHARS], ys, support
 
 
 def appview_outage_failures():
@@ -1550,9 +1607,10 @@ def appview_outage_failures():
 
 def notice_next_editions(files, sleep=time.sleep):
     """Page ops once per con when its posts name a year past its newest edition
-    that hasn't been noticed yet; each year is recorded as "<series>:<year>" in
-    NOTICED_FILE. The message names every such year, links the newest matching
-    post and up to NOTICE_EXTRA_LINKS more. A notice is
+    that hasn't been noticed yet, or was noticed NOTICE_REPEAT_DAYS ago or more
+    and has a post not seen before; each year is recorded as "<series>:<year>"
+    in NOTICED_FILE. The message names every such year that fits, links a post
+    for each and up to NOTICE_EXTRA_LINKS more. A notice is
     recorded only after Telegram accepts the message, so a
     failed send retries at the next sweep. The first failed send or state write,
     or NOTICE_FETCH_FAILURE_LIMIT failed feed fetches in a row, ends the pass:
@@ -1590,59 +1648,51 @@ def notice_next_editions(files, sleep=time.sleep):
             # One notice per con, not per post: a con that has announced next
             # year mentions it in many posts, and every one of them used to page
             # ops. Each later year is recorded as "<series>:<year>", so later
-            # posts about a noticed year send nothing. All of a con's unnoticed
-            # years go in the same message and are recorded together, so a
-            # failed send retries them together and a post naming two years is
-            # still one send. The feed is newest first.
+            # posts about a noticed year send nothing until NOTICE_REPEAT_DAYS
+            # have passed; then a post not seen before can page for that year
+            # again, in case the first notice was a passing mention that ops
+            # dismissed. All of a con's eligible years go in the same message
+            # and are recorded together, so a failed send retries them together
+            # and a post naming two years is still one send. The feed is newest
+            # first.
             series = os.path.basename(fn)[:-5]
             matched = []
             years = set()
             for post in posts:
-                if not post.get("url"):
+                url = post.get("url")
+                if not url:
                     continue
-                new_years = {y for y in later_years(post.get("text"), newest_year)
-                             if f"{series}:{y}" not in noticed}
-                if new_years:
-                    matched.append(post)
-                    years |= new_years
+                eligible = set()
+                for y in later_years(post.get("text"), newest_year):
+                    record = noticed.get(f"{series}:{y}")
+                    if record is None or (notice_expired(record) and url not in noticed):
+                        eligible.add(y)
+                if eligible:
+                    matched.append((post, eligible))
+                    years |= eligible
             if not matched:
                 continue
-            years = sorted(years)
+            text, years, covered = build_next_edition_notice(
+                con.get("name", os.path.basename(fn)), newest_year, matched, sorted(years),
+                {y: noticed.get(f"{series}:{y}") for y in years})
             years_text = " and ".join(str(y) for y in years)
-            first = matched[0]
-            # the newest post for each year, so every year in the message has
-            # a post ops can check, and its record points at a post naming it
-            support = {y: next(p for p in matched
-                               if y in later_years(p.get("text"), newest_year))
-                       for y in years}
             if attempts:
                 sleep(NOTICE_SEND_INTERVAL)
             attempts += 1
-            text = (f"📅 {con.get('name', os.path.basename(fn))} may have announced a {years_text} "
-                    f"edition (newest listed: {newest_year}).\n{first['url']}\n\n"
-                    f"{first.get('text', '')[:1500]}")
-            if len(matched) > 1:
-                # each year's supporting post first, then the newest others
-                more = []
-                for p in [support[y] for y in years] + matched[1:]:
-                    if p is not first and p["url"] not in more:
-                        more.append(p["url"])
-                more = more[:max(NOTICE_EXTRA_LINKS, len(years) - 1)]
-                text += (f"\n\n{len(matched) - 1} other recent post(s) mention a later year:\n"
-                         + "\n".join(more))
             if not ops_notify(text):
                 log(f"next-edition: notice for {series} {years_text} not sent; stopping, "
                     "the rest retry next sweep")
                 break
             sent += 1
-            for year in years:
-                noticed[f"{series}:{year}"] = {"url": support[year]["url"],
-                                               "noticedAt": TODAY.isoformat()}
+            for year, post in covered.items():
+                noticed[f"{series}:{year}"] = {"url": post["url"], "noticedAt": TODAY.isoformat()}
             # Also record each post URL the notice covered, in the earlier
             # per-post shape, so a rollback to a worker that dedups by post
             # URL doesn't page ops again for these posts.
-            for post in matched:
-                noticed.setdefault(post["url"], {"series": series, "noticedAt": TODAY.isoformat()})
+            for post, eligible in matched:
+                if eligible & set(years):
+                    noticed.setdefault(post["url"], {"series": series,
+                                                     "noticedAt": TODAY.isoformat()})
             try:
                 save_noticed(noticed)  # per send, so a crash mid-burst can't re-send the earlier ones
             except OSError as e:

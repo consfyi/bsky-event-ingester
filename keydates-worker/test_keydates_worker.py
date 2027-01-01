@@ -4161,6 +4161,79 @@ class NextEditionNoticeTest(unittest.TestCase):
         self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3p0")
         self.assertEqual(state["blfc:2028"]["url"], f"https://bsky.app/profile/{DID}/post/3late")
 
+    def later(self, days):
+        """Move TODAY forward for the rest of the test."""
+        p = unittest.mock.patch.object(kw, "TODAY", self.TODAY + datetime.timedelta(days=days))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_new_post_after_the_repeat_window_sends_again(self):
+        # ops may have dismissed the first notice as a passing mention; a real
+        # announcement later must still get through
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", "Thanks all! Maybe see you in 2027?")]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.later(kw.NOTICE_REPEAT_DAYS)
+        self.feeds[DID] = [self.post("3bbb", self.BLFC_TEXT)] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertIn("/post/3bbb", self.sent[1])
+        self.assertIn(f"first noticed {self.TODAY.isoformat()}", self.sent[1])
+        with open(kw.NOTICED_FILE) as f:
+            state = json.load(f)
+        self.assertEqual(state["blfc:2027"]["url"], f"https://bsky.app/profile/{DID}/post/3bbb")
+        self.assertEqual(state["blfc:2027"]["noticedAt"], kw.TODAY.isoformat())
+        # and the window starts again from the repeat
+        self.feeds[DID] = [self.post("3ccc", "BLFC 2027 hotel block opens soon")] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 0)
+
+    def test_new_post_inside_the_repeat_window_sends_nothing(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT)]
+        self.run_notice([fn])
+        self.later(kw.NOTICE_REPEAT_DAYS - 1)
+        self.feeds[DID] = [self.post("3bbb", "BLFC 2027 registration opens soon")] + self.feeds[DID]
+        self.assertEqual(self.run_notice([fn]), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_only_old_posts_after_the_repeat_window_send_nothing(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        self.feeds[DID] = [self.post("3aaa", self.BLFC_TEXT),
+                           self.post("3bbb", "BLFC 2027 registration opens soon")]
+        self.run_notice([fn])
+        self.later(kw.NOTICE_REPEAT_DAYS * 3)
+        self.assertEqual(self.run_notice([fn]), 0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_record_without_a_readable_date_does_not_repeat(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        with open(kw.NOTICED_FILE, "w") as f:
+            json.dump({"blfc:2027": {"url": "x", "noticedAt": "not a date"},
+                       "blfc:2028": {"url": "y"}}, f)
+        self.later(kw.NOTICE_REPEAT_DAYS * 3)
+        self.feeds[DID] = [self.post("3aaa", "BLFC 2027 and 2028 news")]
+        self.assertEqual(self.run_notice([fn]), 0)
+
+    def test_notice_fits_telegram_and_links_every_year_it_names(self):
+        fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
+        # more posts, each naming its own year, than one message can link
+        self.feeds[DID] = [self.post(f"3y{2027 + i}", f"Plans for BLFC {2027 + i}. " + "x" * 200)
+                           for i in range(80)]
+        self.assertEqual(self.run_notice([fn]), 1)
+        text = self.sent[0]
+        self.assertLessEqual(len(text), kw.NOTICE_MAX_CHARS)
+        named = [int(y) for y in re.search(r"announced a (.*?) edition", text).group(1).split(" and ")]
+        self.assertGreater(len(named), 1)
+        self.assertLess(len(named), 80)
+        for y in named:
+            self.assertIn(f"/post/3y{y}", text)
+        with open(kw.NOTICED_FILE) as f:
+            recorded = sorted(int(k.split(":")[1]) for k in json.load(f) if k.startswith("blfc:"))
+        self.assertEqual(recorded, named)
+        # the years that didn't fit go out on the next sweep
+        self.assertEqual(self.run_notice([fn]), 1)
+        self.assertLessEqual(len(self.sent[1]), kw.NOTICE_MAX_CHARS)
+        self.assertIn(f"/post/3y{named[-1] + 1}", self.sent[1])
+
     def test_covered_post_urls_are_recorded_for_a_rollback(self):
         # a worker that dedups by post URL must not re-send these after a rollback
         fn = self.write_con("Blfc", [("2026-10-12", "2026-10-15")])
